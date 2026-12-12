@@ -2,6 +2,11 @@ name: PR-Agent
 
 on:
   workflow_call:
+    inputs:
+      runs-on:
+        description: Runner label for the PR-Agent job.
+        type: string
+        default: ubuntu-latest
     secrets:
       CLAUDE_CODE_OAUTH_TOKEN:
         required: false
@@ -25,7 +30,7 @@ jobs:
     concurrency:
       group: pr-agent-${{ github.repository }}-${{ (github.event_name == 'pull_request' || (github.event_name == 'issue_comment' && startsWith(github.event.comment.body, '/review'))) && (github.event.pull_request.number || github.event.issue.number) || github.run_id }}
       cancel-in-progress: true
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.runs-on || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@v4
         with:
