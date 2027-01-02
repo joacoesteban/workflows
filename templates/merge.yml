@@ -1,22 +1,103 @@
 name: Merge
 
-# pull_request_target runs this file from the base branch, so a pull request
-# cannot rewrite it to read MERGE_APP_KEY.
+# GitHub reads a dispatched workflow from the ref it is started on, and the
+# sandbox can only start it on the default branch, so a pull request cannot
+# rewrite this file to read MERGE_APP_KEY.
 on:
-  pull_request_target:
-    types: [labeled]
+  workflow_dispatch:
+    inputs:
+      pr:
+        description: The pull request to merge. In a stack, every open one below it merges too.
+        required: true
+        type: number
+
+env:
+  SANDBOX_DISPATCH: allowed
+
+# One at a time, so a pull request cannot pass the rebase check while another
+# one is merging.
+concurrency:
+  group: merge
+  cancel-in-progress: false
+  queue: max
 
 jobs:
   merge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       actions: read
       checks: read
       contents: read
-      pull-requests: write
+      pull-requests: read
       statuses: read
-    uses: joacoesteban/workflows/.github/workflows/merge.yml@main
-    with:
-      method: ${{ vars.MERGE_METHOD }}
-      client-id: ${{ vars.MERGE_APP_CLIENT_ID }}
-    secrets:
-      MERGE_APP_KEY: ${{ secrets.MERGE_APP_KEY }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ inputs.pr }}
+      DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      METHOD: ${{ vars.MERGE_METHOD || 'merge' }}
+    steps:
+      - name: Targets the default branch
+        run: |
+          alone=$(gh api "repos/$GH_REPO/pulls/$PR" --jq '
+            {base: {ref: .base.ref}, pull_requests: [{number, state, draft, head: {sha: .head.sha}}]}')
+          stacks=$(gh api "repos/$GH_REPO/stacks?pull_request=$PR")
+          pulls=$(jq --compact-output --argjson alone "$alone" '
+            (env.PR | tonumber) as $pr
+            | .[0] // $alone
+            | if .base.ref != env.DEFAULT_BRANCH
+              then error("Merge into \(env.DEFAULT_BRANCH) only: #\($pr) targets \(.base.ref)")
+              else .pull_requests[:(.pull_requests | map(.number) | index($pr)) + 1]
+                | map(select(.state == "open") | {number, draft, sha: .head.sha})
+                | if last.number == $pr then . else error("#\($pr) is not open") end
+              end' <<< "$stacks")
+          head=$(jq --raw-output 'last.sha' <<< "$pulls")
+          printf '%s\n' "PULLS=$pulls" "HEAD=$head" >> "$GITHUB_ENV"
+      - name: Checks passed
+        run: |
+          for pull in $(jq '.[].number' <<< "$PULLS"); do
+            gh pr view "$pull" --json number,statusCheckRollup --jq '
+              [.statusCheckRollup[]
+                | select(.workflowName != env.GITHUB_WORKFLOW)
+                | select(.conclusion // .state | IN("SUCCESS", "NEUTRAL", "SKIPPED") | not)
+                | .name // .context] as $failing
+              | if ($failing | length) > 0 then error("Checks not passed on #\(.number): \($failing | join(", "))") else empty end'
+          done
+      # Merges made with GITHUB_TOKEN start no push workflows and close no
+      # linked issues, even when it can write issues.
+      - id: app
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.MERGE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MERGE_APP_KEY }}
+      # GitHub merges a branch that is behind, so this runs right before the
+      # merge to leave no time for the default branch to move.
+      - name: Rebased onto the default branch
+        run: >
+          gh api "repos/$GH_REPO/compare/$DEFAULT_BRANCH...$HEAD" --jq '
+            [.commits[].sha] as $commits
+            | [env.PULLS | fromjson[] | select(.sha | IN($commits[]) | not) | "#\(.number)"] as $detached
+            | if .behind_by > 0 then error("Rebase onto \(env.DEFAULT_BRANCH): \(.behind_by) commits behind")
+              elif any(.commits[]; .parents | length > 1) then error("Rebase onto \(env.DEFAULT_BRANCH) without merge commits")
+              elif ($detached | length) > 0 then error("Rebase the stack: #\(env.PR) lacks the latest commits of \($detached | join(", "))")
+              else empty end'
+      - name: Ready for review
+        run: |
+          for pull in $(jq '.[] | select(.draft).number' <<< "$PULLS"); do
+            gh pr ready "$pull"
+          done
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
+      - name: Merge
+        run: |
+          merge="repos/$GH_REPO/pulls/$PR/merge-async"
+          result=$(gh api --method PUT "$merge" -f sha="$HEAD" -f merge_method="$METHOD")
+          uuid=$(jq --raw-output '.details.uuid' <<< "$result")
+          while [ "$(jq --raw-output '.status' <<< "$result")" = pending ]; do
+            sleep 3
+            result=$(gh api "$merge/$uuid")
+          done
+          jq 'if .status == "failed" then error(.details.message) else . end' <<< "$result"
+        env:
+          GH_TOKEN: ${{ steps.app.outputs.token }}
