@@ -41,7 +41,7 @@ jobs:
       - name: Targets the default branch
         run: |
           alone=$(gh api "repos/$GH_REPO/pulls/$PR" --jq '
-            {base: {ref: .base.ref}, pull_requests: [{number, state, draft, head: {sha: .head.sha}}]}')
+            {base: {ref: .base.ref}, pull_requests: [{number, state, merged_at, draft, head: {sha: .head.sha}}]}')
           stacks=$(gh api "repos/$GH_REPO/stacks?pull_request=$PR")
           pulls=$(jq --compact-output --argjson alone "$alone" '
             (env.PR | tonumber) as $pr
@@ -49,8 +49,11 @@ jobs:
             | if .base.ref != env.DEFAULT_BRANCH
               then error("Merge into \(env.DEFAULT_BRANCH) only: #\($pr) targets \(.base.ref)")
               else .pull_requests[:(.pull_requests | map(.number) | index($pr)) + 1]
-                | map(select(.state == "open") | {number, draft, sha: .head.sha})
-                | if last.number == $pr then . else error("#\($pr) is not open") end
+                | map(select(.merged_at == null))
+                | map(select(.state != "open") | "#\(.number)") as $closed
+                | if last.number != $pr then error("#\($pr) is already merged")
+                  elif ($closed | length) > 0 then error("Closed without merging: \($closed | join(", "))")
+                  else map({number, draft, sha: .head.sha}) end
               end' <<< "$stacks")
           head=$(jq --raw-output 'last.sha' <<< "$pulls")
           printf '%s\n' "PULLS=$pulls" "HEAD=$head" >> "$GITHUB_ENV"
@@ -58,11 +61,13 @@ jobs:
         run: |
           for pull in $(jq '.[].number' <<< "$PULLS"); do
             gh pr view "$pull" --json number,statusCheckRollup --jq '
-              [.statusCheckRollup[]
-                | select(.workflowName != env.GITHUB_WORKFLOW)
-                | select(.conclusion // .state | IN("SUCCESS", "NEUTRAL", "SKIPPED") | not)
-                | .name // .context] as $failing
-              | if ($failing | length) > 0 then error("Checks not passed on #\(.number): \($failing | join(", "))") else empty end'
+              [.statusCheckRollup[] | select(.workflowName != env.GITHUB_WORKFLOW)] as $checks
+              | [$checks[]
+                  | select(.conclusion // .state | IN("SUCCESS", "NEUTRAL", "SKIPPED") | not)
+                  | .name // .context] as $failing
+              | if ($checks | length) == 0 then error("No checks have started on #\(.number)")
+                elif ($failing | length) > 0 then error("Checks not passed on #\(.number): \($failing | join(", "))")
+                else empty end'
           done
       # Merges made with GITHUB_TOKEN start no push workflows and close no
       # linked issues, even when it can write issues.
